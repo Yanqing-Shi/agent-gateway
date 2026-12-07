@@ -140,6 +140,7 @@ async def assemble_services(
     startup_t0: float,
     connect_with_retry: Callable[..., Awaitable[None]] = _connect_with_retry,
     required_client_type: str | tuple[str, ...] | None = None,
+    restart_agentserver: Callable[[str | None], Awaitable[None]] | None = None,
 ) -> GatewayServices:
     from agent_gateway.channel_manager.channel_manager import ChannelManager
     from agent_gateway.cleanup import start_background_cleanup
@@ -257,6 +258,7 @@ async def assemble_services(
     client = assemble_client(
         agent_server_ext, mode=agent_client_mode, enterprise=is_enterprise(), uri=agent_server_url,
         ssl_context=agent_server_ssl_context,
+        restart_agentserver=restart_agentserver,
     )
     if agent_server_ext is not None:
         logger.info("[App] using extension AgentServerClient: %s", agent_server_ext.metadata.name)
