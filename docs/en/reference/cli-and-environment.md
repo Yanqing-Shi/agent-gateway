@@ -30,6 +30,10 @@ Entry points: `agent-gateway` (gateway + channels) and `agent-gateway-acp` (ACP 
 
 ### Upstream entry points
 
+AG-UI is enabled by default on WebChannel and accepts any origin by default. Set `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` to apply the WebSocket origin policy to both preflight and run requests at `/api/ag-ui/run`. List permitted hostnames in `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS`, separated by commas. Include `none` to permit requests without an Origin header. Rejected requests return HTTP 403 with `ORIGIN_NOT_ALLOWED`.
+
+With origin checks off and no authentication configured, any webpage that can reach Gateway can invoke the agent anonymously and read its SSE responses. Configure authentication in production. Use the shared origin check or a reverse proxy to restrict browser origins as needed. Require valid credentials when exposing the endpoint to public or untrusted networks.
+
 | Variable | Default | Description |
 | --- | --- | --- |
 | `WEB_HOST` | `127.0.0.1` | WebChannel bind host |
