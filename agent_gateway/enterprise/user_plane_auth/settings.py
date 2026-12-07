@@ -13,16 +13,14 @@ from typing import Optional
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from agent_gateway.enterprise.config.manager_config.infrastructure.config import load_env
-
-_NETWORK_DB_TYPES = ("mysql", "postgresql")
-
 
 class UserPlaneSettings(BaseSettings):
     """用户面认证依赖的两项外部配置：身份中心和 Manager 库。"""
 
     model_config = SettingsConfigDict(
         extra="ignore",
+        # 既可以用环境变量名构造，也可以直接按字段名传入（测试和代码内构造）。
+        populate_by_name=True,
         # 部署工具注入的空值等同于未配置；否则端口这类整数字段无法通过校验。
         env_ignore_empty=True,
     )
@@ -63,12 +61,16 @@ class UserPlaneSettings(BaseSettings):
                 "GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT (must not exceed GATEWAY_IDENTITY_CENTER_TIMEOUT)"
             )
         db_type = str(self.manager_db_type or "").strip().lower()
+        # 使用时才导入，理由同 get_user_plane_settings()：启动时会导入本包做这项校验。
+        from openjiuwen_runtime.foundation.db.utils import is_mysql, is_postgresql, is_sqlite
+
+        # 数据库类型是否受支持，与创建连接句柄时使用同一组判定，别名在这里同样有效。
         if not db_type:
             missing.append("GATEWAY_MANAGER_DB_TYPE")
-        elif db_type == "sqlite":
+        elif is_sqlite(db_type):
             if not str(self.manager_db_sqlite_path or "").strip():
                 missing.append("GATEWAY_MANAGER_DB_SQLITE_PATH")
-        elif db_type in _NETWORK_DB_TYPES:
+        elif is_mysql(db_type) or is_postgresql(db_type):
             for field, env_name in (
                 ("manager_db_host", "GATEWAY_MANAGER_DB_HOST"),
                 ("manager_db_port", "GATEWAY_MANAGER_DB_PORT"),
@@ -85,5 +87,9 @@ class UserPlaneSettings(BaseSettings):
 
 def get_user_plane_settings() -> UserPlaneSettings:
     """每次重新读取环境变量，部署工具后续注入的配置能够生效。"""
+    # 启动时会导入本模块做配置校验，而加载 .env 的那个模块依赖 openjiuwen_runtime，
+    # 所以在使用时才导入；没有启用用户面认证的部署可以不安装这个包。
+    from agent_gateway.enterprise.config.manager_config.infrastructure.config import load_env
+
     load_env()
     return UserPlaneSettings()
