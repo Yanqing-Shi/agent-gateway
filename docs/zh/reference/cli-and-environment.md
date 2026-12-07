@@ -30,6 +30,8 @@
 
 ### 上游入口
 
+AG-UI 随 WebChannel 默认启用，`/api/ag-ui/run` 默认接受任意 Origin。设置 `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 后，预检和运行请求均使用 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` 校验来源。[AG-UI 接入指南](../AG-UI.md)
+
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `WEB_HOST` | `127.0.0.1` | WebChannel 绑定地址 |
