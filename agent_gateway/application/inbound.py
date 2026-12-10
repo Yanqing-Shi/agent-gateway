@@ -30,6 +30,16 @@ from agent_gateway.telemetry import trace_stage
 logger = logging.getLogger("gateway")
 _LOGIN_REFRESH_WAIT_S = LOGIN_REFRESH_WAIT_S
 
+
+def _strip_client_model_auth(params: dict[str, Any]) -> None:
+    """Remove any caller-supplied ``_model_auth`` before server credential resolution."""
+    if params.pop(E2A_MODEL_AUTH_PARAM_KEY, None) is not None:
+        logger.warning(
+            "[ModelAuth] 客户端请求里带了 %s，已丢弃（该键只允许服务端写）",
+            E2A_MODEL_AUTH_PARAM_KEY,
+        )
+
+
 def _auth_session_id(msg) -> str | None:
     """从入站消息里取调用方的**登录会话** id（不是对话 session_id）。
 
@@ -85,6 +95,8 @@ def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
 
     req_method = getattr(msg, "req_method", None) or ReqMethod.CHAT_SEND
     params = dict(msg.params or {})
+    # 无条件剥离客户端伪造的 _model_auth，不让它依赖 apply_model_auth 开关。
+    _strip_client_model_auth(params)
     if "query" not in params and "content" in params:
         params["query"] = params["content"]
     if req_method == ReqMethod.CHAT_RESUME:
@@ -227,45 +239,37 @@ class InboundQueue:
 
 @dataclass(frozen=True)
 class MessagePreprocessor:
-    """Explicit callbacks shared by the original Web, TUI and ACP paths."""
+    """Inbound preprocessing shared by Web, TUI and ACP channels.
 
-    refresh_credentials: Callable[[Any], Awaitable[None]]
-    normalize: Callable[[Any], Any]
-    inject_work_mode: Callable[[Any], None]
+    When ``credential_access`` is bound (production mode), ``_prepare`` runs pure
+    message normalization and resolves model login credentials through ``credential_access``.
+    When ``credential_access`` is ``None``, it falls back to ``_refresh_expired_login_credential``
+    followed by ``_normalize_gateway_message``.
+    """
+
     credential_access: CredentialAccess | None = None
 
-    def with_credential_access(self, access: CredentialAccess) -> MessagePreprocessor:
-        """Bind explicit credential access and take over normalization and lookup.
-
-        Legacy callbacks remain for instances without credential access. Once access is
-        bound, this instance intentionally uses the shared normalization and the explicit
-        access port instead of those callbacks.
-        """
-        return MessagePreprocessor(self.refresh_credentials, self.normalize, self.inject_work_mode, access)
+    def with_credential_access(self, access: CredentialAccess | None) -> MessagePreprocessor:
+        """Return a preprocessor bound to explicit credential access."""
+        return MessagePreprocessor(credential_access=access)
 
     async def _prepare(self, msg: Any) -> Any:
         if self.credential_access is None:
             with trace_stage("preprocess.credentials"):
-                await self.refresh_credentials(msg)
-            return self.normalize(msg)
+                await _refresh_expired_login_credential(msg)
+            return _normalize_gateway_message(msg)
 
-        # Never let caller-supplied credentials survive a failed lookup.
-        if isinstance(msg.params, dict):
-            if msg.params.pop(E2A_MODEL_AUTH_PARAM_KEY, None) is not None:
-                logger.warning(
-                    "[ModelAuth] 客户端请求里带了 %s，已丢弃（该键只允许服务端写）",
-                    E2A_MODEL_AUTH_PARAM_KEY,
-                )
         normalized = _normalize_gateway_message(msg, apply_model_auth=False)
-        model_name = str(normalized.params.get('model_name') or '').strip()
+        params = getattr(normalized, "params", None)
+        model_name = str(params.get("model_name") or "").strip() if isinstance(params, dict) else ""
         with trace_stage("preprocess.credentials"):
             try:
                 auth = await self.credential_access.request_model_auth(_auth_session_id(msg), model_name)
             except Exception:  # Login availability must not break request forwarding.
                 logger.debug('[App] Credential lookup failed; forwarding without login credentials', exc_info=True)
                 auth = None
-        if auth is not None:
-            normalized.params[E2A_MODEL_AUTH_PARAM_KEY] = auth.to_params()
+        if auth is not None and isinstance(params, dict):
+            params[E2A_MODEL_AUTH_PARAM_KEY] = auth.to_params()
         return normalized
 
     async def _deliver(self, msg: Any, channel_manager: Any) -> None:
@@ -273,7 +277,7 @@ class MessagePreprocessor:
         normalized = await self._prepare(msg)
         method = request_method_name(getattr(msg, "req_method", None))
         if method == "session.create":
-            self.inject_work_mode(normalized)
+            _inject_session_work_mode(normalized)
         await channel_manager.deliver_to_message_handler(normalized)
 
     async def forward(self, msg: Any, channel_manager: Any) -> None:
