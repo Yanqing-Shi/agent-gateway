@@ -20,14 +20,15 @@ def _message(channel='web', method=ReqMethod.CHAT_SEND):
 async def test_all_inbound_channels_use_only_explicit_credentials(monkeypatch, channel):
     from agent_gateway.application import inbound
     from agent_gateway.auth.credential_access import ModelCredential
+    monkeypatch.setattr(inbound, '_refresh_expired_login_credential', AsyncMock(side_effect=AssertionError('legacy refresh used')))
+    monkeypatch.setattr(inbound, '_normalize_model_auth', lambda *_args: pytest.fail('legacy model auth used'))
     access = SimpleNamespace(request_model_auth=AsyncMock(return_value=ModelCredential('https://test.invalid', 'server-token', 'ref')))
-    processor = inbound.MessagePreprocessor(AsyncMock(), lambda msg: pytest.fail('legacy normalization used'), lambda msg: None)
-    processor = processor.with_credential_access(access)
+    processor = inbound.MessagePreprocessor().with_credential_access(access)
     manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
     msg = _message(channel)
     assert await processor.for_channel(manager, {'chat.send'}, {'chat.send'}, channel)(msg) is True
     sent = manager.deliver_to_message_handler.await_args.args[0]
-    assert '_model_auth' not in msg.params
+    assert msg.params['_model_auth'] == {'api_key': 'forged'}
     assert sent.params['query'] == 'hello'
     assert sent.params['_model_auth'] == {'api_base': 'https://test.invalid', 'api_key': 'server-token', 'credential_ref': 'ref'}
     assert sent.user_id == 'business-a' and sent.session_id == 'session-a'
@@ -35,10 +36,46 @@ async def test_all_inbound_channels_use_only_explicit_credentials(monkeypatch, c
     access.request_model_auth.assert_awaited_once_with('login-a', 'login-model')
 
 
+def test_normalize_gateway_message_always_strips_client_model_auth_without_mutating_input(caplog):
+    from agent_gateway.application.inbound import _normalize_gateway_message
+
+    msg = _message()
+    with caplog.at_level(logging.WARNING, logger='gateway'):
+        normalized = _normalize_gateway_message(msg, apply_model_auth=False)
+
+    assert '_model_auth' not in normalized.params
+    assert msg.params['_model_auth'] == {'api_key': 'forged'}
+    assert sum(
+        1
+        for record in caplog.records
+        if record.getMessage() == "[ModelAuth] 客户端请求里带了 _model_auth，已丢弃（该键只允许服务端写）"
+    ) == 1
+
+
+async def test_default_preprocessor_binds_credential_access_cleanly():
+    from agent_gateway.application.inbound import MessagePreprocessor
+    from agent_gateway.auth.credential_access import ModelCredential
+
+    access = SimpleNamespace(
+        request_model_auth=AsyncMock(return_value=ModelCredential('https://test.invalid', 'server-token', 'ref'))
+    )
+    processor = MessagePreprocessor(credential_access=access)
+    manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
+
+    await processor.forward(_message(), manager)
+
+    sent = manager.deliver_to_message_handler.await_args.args[0]
+    assert sent.params['_model_auth'] == {
+        'api_base': 'https://test.invalid',
+        'api_key': 'server-token',
+        'credential_ref': 'ref',
+    }
+
+
 async def test_credential_failure_keeps_dispatch_but_never_client_credentials():
     from agent_gateway.application import inbound
     access = SimpleNamespace(request_model_auth=AsyncMock(side_effect=ConnectionError('offline')))
-    processor = inbound.MessagePreprocessor(AsyncMock(), lambda msg: msg, lambda msg: None).with_credential_access(access)
+    processor = inbound.MessagePreprocessor().with_credential_access(access)
     manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
     await processor.forward(_message(), manager)
     assert '_model_auth' not in manager.deliver_to_message_handler.await_args.args[0].params
@@ -49,7 +86,7 @@ async def test_client_credential_removal_is_audited(caplog):
     from agent_gateway.auth.credential_access import ModelCredential
 
     access = SimpleNamespace(request_model_auth=AsyncMock(return_value=ModelCredential('https://test.invalid', 'server-token', 'ref')))
-    processor = inbound.MessagePreprocessor(AsyncMock(), lambda msg: msg, lambda msg: None).with_credential_access(access)
+    processor = inbound.MessagePreprocessor().with_credential_access(access)
     manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
 
     with caplog.at_level(logging.WARNING, logger='gateway'):
@@ -61,11 +98,12 @@ async def test_client_credential_removal_is_audited(caplog):
     )
 
 
-async def test_new_credential_path_retains_resume_and_work_mode_semantics():
+async def test_new_credential_path_retains_resume_and_work_mode_semantics(monkeypatch):
     from agent_gateway.application import inbound
     events = []
     access = SimpleNamespace(request_model_auth=AsyncMock(return_value=None))
-    processor = inbound.MessagePreprocessor(AsyncMock(), lambda msg: msg, lambda msg: events.append('mode')).with_credential_access(access)
+    monkeypatch.setattr(inbound, '_inject_session_work_mode', lambda _msg: events.append('mode'))
+    processor = inbound.MessagePreprocessor().with_credential_access(access)
     manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
     await processor.forward(_message(method=ReqMethod.CHAT_RESUME), manager)
     sent = manager.deliver_to_message_handler.await_args.args[0]
